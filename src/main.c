@@ -56,6 +56,7 @@ enum hil_command
     HIL_COMMAND_SET_HID_SERVICE = 0x17,
     HIL_COMMAND_PAUSE_ADVERTISING = 0x18,
     HIL_COMMAND_SET_BONDING = 0x19,
+    HIL_COMMAND_SET_ADVERTISING_PROFILE = 0x1a,
 };
 
 struct hil_operation_fault
@@ -114,7 +115,20 @@ static bool notify_on_subscribe_armed;
 static bool auxiliary_service_requested;
 static struct k_work_delayable hid_service_work;
 static bool hid_service_requested;
+#define HIL_ADV_NO_NAME BIT(0)
+#define HIL_ADV_OTHER_NAME BIT(1)
+#define HIL_ADV_OTHER_SERVICE BIT(2)
+#define HIL_ADV_COUNTER BIT(3)
+#define HIL_ADV_FLAGS (HIL_ADV_NO_NAME | HIL_ADV_OTHER_NAME | HIL_ADV_OTHER_SERVICE | HIL_ADV_COUNTER)
+#define HIL_ADV_COUNTER_INTERVAL_MS 200
+
+static struct k_work_delayable advertising_counter_work;
+static struct k_spinlock advertising_lock;
+static int64_t advertising_pause_start_ms;
 static int64_t advertising_paused_until_ms;
+static uint8_t advertising_flags;
+static uint8_t advertising_extra[4];
+static uint8_t advertising_extra_length;
 static bool bonding_enabled;
 static uint16_t ccc_delay_ms;
 static bool indicate_on_subscribe_armed;
@@ -365,9 +379,15 @@ static void reset_state(void)
     {
         (void)bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
     }
-    if (advertising_paused_until_ms != 0)
+    k_spinlock_key_t advertising_key = k_spin_lock(&advertising_lock);
+    bool resume_advertising = advertising_paused_until_ms != 0;
+    advertising_pause_start_ms = 0;
+    advertising_paused_until_ms = 0;
+    advertising_flags = 0;
+    advertising_extra_length = 0;
+    k_spin_unlock(&advertising_lock, advertising_key);
+    if (resume_advertising)
     {
-        advertising_paused_until_ms = 0;
         k_work_reschedule(&advertising_work, K_NO_WAIT);
     }
     ccc_delay_ms = 0;
@@ -916,14 +936,38 @@ static ssize_t execute_control(const uint8_t *command, uint16_t len, bool *reboo
         bonding_enabled = payload[0] != 0;
         break;
     case HIL_COMMAND_PAUSE_ADVERTISING:
-        if (payload_length != 2)
+    {
+        if (payload_length != 2 && payload_length != 4)
         {
             return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
         }
-        advertising_paused_until_ms = k_uptime_get() + sys_get_le16(payload);
-        (void)bt_le_adv_stop();
-        k_work_reschedule(&advertising_work, K_MSEC(sys_get_le16(payload)));
+        uint16_t delay_ms = payload_length == 4 ? sys_get_le16(payload + 2) : 0;
+        k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+        advertising_pause_start_ms = k_uptime_get() + delay_ms;
+        advertising_paused_until_ms = advertising_pause_start_ms + sys_get_le16(payload);
+        k_spin_unlock(&advertising_lock, key);
+        k_work_reschedule(&advertising_work, K_MSEC(delay_ms));
         break;
+    }
+    case HIL_COMMAND_SET_ADVERTISING_PROFILE:
+    {
+        if (payload_length == 0 || (payload[0] & ~HIL_ADV_FLAGS) != 0)
+        {
+            return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+        }
+        size_t extra_length = payload_length - 1;
+        size_t max_extra = (payload[0] & HIL_ADV_COUNTER) ? 2 : sizeof(advertising_extra);
+        if (extra_length > max_extra)
+        {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+        }
+        k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+        advertising_flags = payload[0];
+        memcpy(advertising_extra, payload + 1, extra_length);
+        advertising_extra_length = extra_length;
+        k_spin_unlock(&advertising_lock, key);
+        break;
+    }
     case HIL_COMMAND_ARM_CCC_DELAY:
         if (payload_length != 2)
         {
@@ -1243,35 +1287,93 @@ static const struct bt_gatt_attr *indicate_attribute(void)
     return &hil_service.attrs[21];
 }
 
-static const struct bt_data advertising_data[] = {
-    BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
-    BT_DATA_BYTES(BT_DATA_UUID128_ALL, BT_UUID_128_ENCODE(0x7e570001, 0x7e57, 0x4e57, 0x8e57, 0x7e5700000001)),
-    BT_DATA_BYTES(BT_DATA_MANUFACTURER_DATA, 0x57, 0x7e,
-                  HIL_CONTRACT_REVISION, 0x00),
-};
+static int publish_advertising_data(bool update)
+{
+    static const uint8_t hil_uuid[] =
+        {BT_UUID_128_ENCODE(0x7e570001, 0x7e57, 0x4e57, 0x8e57, 0x7e5700000001)};
+    static const uint8_t other_uuid[] =
+        {BT_UUID_128_ENCODE(0x7e57ff01, 0x7e57, 0x4e57, 0x8e57, 0x7e5700000001)};
+    static const char alternate_name[] = "UniversalBLE-HIL-B";
+    uint8_t manufacturer[8] = {0x57, 0x7e, HIL_CONTRACT_REVISION, 0x00};
 
-static const struct bt_data scan_response_data[] = {
-    BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
-};
+    k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+    uint8_t flags = advertising_flags;
+    size_t manufacturer_length = 4 + advertising_extra_length;
+    memcpy(manufacturer + 4, advertising_extra, advertising_extra_length);
+    k_spin_unlock(&advertising_lock, key);
+
+    if (flags & HIL_ADV_COUNTER)
+    {
+        sys_put_le16((uint16_t)(k_uptime_get() / HIL_ADV_COUNTER_INTERVAL_MS),
+                     manufacturer + manufacturer_length);
+        manufacturer_length += 2;
+    }
+    const struct bt_data advertisement[] = {
+        BT_DATA_BYTES(BT_DATA_FLAGS, BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR),
+        BT_DATA(BT_DATA_UUID128_ALL, flags & HIL_ADV_OTHER_SERVICE ? other_uuid : hil_uuid,
+                sizeof(hil_uuid)),
+        BT_DATA(BT_DATA_MANUFACTURER_DATA, manufacturer, manufacturer_length),
+    };
+    const char *name = flags & HIL_ADV_OTHER_NAME ? alternate_name : CONFIG_BT_DEVICE_NAME;
+    const struct bt_data response = BT_DATA(BT_DATA_NAME_COMPLETE, name, strlen(name));
+    size_t response_count = (flags & HIL_ADV_NO_NAME) ? 0 : 1;
+    int err;
+    if (update)
+    {
+        err = bt_le_adv_update_data(advertisement, ARRAY_SIZE(advertisement),
+                                   &response, response_count);
+    }
+    else
+    {
+        err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, advertisement,
+                             ARRAY_SIZE(advertisement), &response, response_count);
+    }
+    if (err == 0 && (flags & HIL_ADV_COUNTER))
+    {
+        k_work_reschedule(&advertising_counter_work, K_MSEC(HIL_ADV_COUNTER_INTERVAL_MS));
+    }
+    return err;
+}
 
 static int start_advertising(void)
 {
-    int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, advertising_data,
-                              ARRAY_SIZE(advertising_data), scan_response_data,
-                              ARRAY_SIZE(scan_response_data));
+    int err = publish_advertising_data(false);
     return err == -EALREADY ? 0 : err;
+}
+
+static void advertising_counter_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    (void)publish_advertising_data(true);
 }
 
 static void advertising_work_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
-    const int64_t paused_for = advertising_paused_until_ms - k_uptime_get();
-    if (paused_for > 0)
+    int64_t now = k_uptime_get();
+    k_spinlock_key_t key = k_spin_lock(&advertising_lock);
+    int64_t until_start = advertising_pause_start_ms - now;
+    int64_t until_end = advertising_paused_until_ms - now;
+    if (until_end <= 0)
     {
-        k_work_reschedule(&advertising_work, K_MSEC(paused_for));
+        advertising_pause_start_ms = 0;
+        advertising_paused_until_ms = 0;
+    }
+    k_spin_unlock(&advertising_lock, key);
+
+    if (until_start <= 0 && until_end > 0)
+    {
+        k_work_cancel_delayable(&advertising_counter_work);
+        (void)bt_le_adv_stop();
+        k_work_reschedule(&advertising_work, K_MSEC(until_end));
         return;
     }
-    advertising_paused_until_ms = 0;
+    struct bt_conn *conn = reference_active_connection();
+    if (conn != NULL)
+    {
+        bt_conn_unref(conn);
+        return;
+    }
     int err = start_advertising();
     if (err != 0)
     {
@@ -1279,9 +1381,12 @@ static void advertising_work_handler(struct k_work *work)
         k_work_reschedule(&advertising_work, K_MSEC(250));
         return;
     }
+    if (until_start > 0)
+    {
+        k_work_reschedule(&advertising_work, K_MSEC(until_start));
+    }
     LOG_INF("Advertising restarted");
 }
-
 static void connected(struct bt_conn *conn, uint8_t err)
 {
     if (err != 0)
@@ -1303,6 +1408,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
         atomic_inc(&connect_fault_triggered);
         schedule_disconnect(connect_fault_delay_ms);
     }
+    k_work_cancel_delayable(&advertising_counter_work);
     LOG_INF("Connected");
 }
 
@@ -1357,6 +1463,7 @@ int main(void)
     boot_magic = 0x48494c32;
     ++boot_count;
     k_work_init_delayable(&advertising_work, advertising_work_handler);
+    k_work_init_delayable(&advertising_counter_work, advertising_counter_handler);
     k_work_init_delayable(&disconnect_work, disconnect_work_handler);
     k_work_init_delayable(&reboot_work, reboot_work_handler);
     k_work_init_delayable(&pressure_work, pressure_work_handler);
